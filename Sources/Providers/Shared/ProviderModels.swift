@@ -4,7 +4,7 @@ enum AccountOrigin: String, CaseIterable {
     case proxy, cursor, factory, codex, opencode, antigravity, copilot, warp, zed, grok, claude, openrouter
     static let additional: [AccountOrigin] = [.codex, .opencode, .antigravity, .copilot, .warp, .zed, .grok, .claude, .openrouter]
     /// Providers whose quota can be read either directly or through CLIProxyAPI's signed-in accounts.
-    static let proxyCapable: [AccountOrigin] = [.codex, .grok, .claude]
+    static let proxyCapable: [AccountOrigin] = [.codex, .grok]
     var supportsProxy: Bool { Self.proxyCapable.contains(self) }
     var isInferenceProvider: Bool { self == .openrouter }
     /// Maps CLIProxyAPI's credential type to the provider it serves.
@@ -12,7 +12,6 @@ enum AccountOrigin: String, CaseIterable {
         switch provider.lowercased() {
         case "codex", "openai": return .codex
         case "xai", "grok": return .grok
-        case "claude", "anthropic": return .claude
         default: return nil
         }
     }

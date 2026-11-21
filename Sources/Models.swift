@@ -83,7 +83,7 @@ struct Account: Identifiable {
     }
     var keyWindows: [QuotaWindow] { Array(windows.filter { !$0.id.contains("review") }.prefix(origin == .proxy && providerName == "Codex" ? 4 : 6)) }
     var minimum: Double? { keyWindows.compactMap(\.remaining).min() }
-    var isStale: Bool { error != nil || updatedAt.map { Date().timeIntervalSince($0) > 600 } == true }
+    var isStale: Bool { error != nil || (![AccountOrigin.antigravity, .claude].contains(origin) && updatedAt.map { Date().timeIntervalSince($0) > 600 } == true) }
 
     static func parse(_ raw: JSON) -> Account? {
         let metadata = raw["metadata"] as? JSON ?? [:]

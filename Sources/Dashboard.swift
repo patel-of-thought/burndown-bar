@@ -545,7 +545,7 @@ struct Dashboard: View {
                         }
                     }
                 } else {
-                    Text("Codex, Grok and Claude connect directly.")
+                    Text("Codex and Grok connect directly.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }.card(padding: 14)
@@ -577,7 +577,16 @@ struct Dashboard: View {
                     ProviderLogo(provider: store.connectionProvider.title, size: 18).frame(width: 24, height: 24)
                     Text(store.connectionProvider.title).font(.headline)
                     Spacer()
-                    Text(connectionUsesProxy ? "CLIProxyAPI" : "Direct").font(.caption).foregroundStyle(.secondary)
+                    if store.connectionProvider.supportsProxy && store.sharedQuotaSource == .proxy {
+                        Picker("Connection source", selection: Binding(
+                            get: { store.quotaSource(for: store.connectionProvider) },
+                            set: { store.setQuotaSource($0, for: store.connectionProvider) })) {
+                                ForEach(QuotaSource.allCases) { Text($0.title).tag($0) }
+                            }
+                        .labelsHidden().pickerStyle(.segmented).frame(width: 175)
+                    } else {
+                        Text("Direct").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 if store.connectionProvider == .cursor {
                     Picker("Cursor source", selection: $store.cursorSource) {
@@ -590,9 +599,15 @@ struct Dashboard: View {
                     }
                 }
                 Text(connectionInstructions).font(.caption).foregroundStyle(.secondary)
-                Button(signInButtonTitle) {
-                    store.connect(store.connectionProvider)
-                }.disabled(store.signingIn)
+                if connectionUsesProxy {
+                    Button("Connect directly") { store.useDirectConnection(store.connectionProvider) }
+                        .disabled(store.signingIn)
+                    Button("Open CLIProxyAPI") { store.openProxy() }
+                        .font(.caption)
+                } else {
+                    Button(signInButtonTitle) { store.connect(store.connectionProvider) }
+                        .disabled(store.signingIn)
+                }
                 if let code = store.githubCode {
                     Text(code).font(.system(.title3, design: .monospaced).weight(.semibold)).textSelection(.enabled)
                     Button("Cancel GitHub sign-in") { store.cancelSignIn() }
@@ -601,7 +616,24 @@ struct Dashboard: View {
                     ProgressView().controlSize(.small)
                     Button("Cancel sign-in") { store.cancelSignIn() }
                 }
-                if store.connectionProvider != .antigravity && !connectionUsesProxy && !(store.connectionProvider == .cursor && store.cursorSource != "manual") {
+                if store.connectionProvider == .claude {
+                    HStack(spacing: 10) {
+                        if store.claudeHookInstalled {
+                            Button("Remove hook") { store.removeClaudeStatusLineHook() }
+                                .font(.caption)
+                        }
+                        Button("Open claude.ai usage") {
+                            if let url = URL(string: AccountOrigin.claude.dashboard) { NSWorkspace.shared.open(url) }
+                        }.font(.caption)
+                    }
+                    DisclosureGroup("Manual ~/.claude/settings.json setup") {
+                        Text(ClaudeStatusLineClient.manualSettingsSnippet())
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }.font(.caption)
+                }
+                if ![AccountOrigin.antigravity, .claude].contains(store.connectionProvider) && !connectionUsesProxy && !(store.connectionProvider == .cursor && store.cursorSource != "manual") {
                     if ![AccountOrigin.copilot, .grok, .codex, .openrouter].contains(store.connectionProvider) {
                         Text(store.connectionProvider == .cursor ? "Paste your Cursor cookie below, or choose Default browser (cookies) to import it automatically." : "Sign in in your default browser, then paste its Cookie header below. Browser cookies are not imported automatically.")
                             .font(.caption).foregroundStyle(.secondary)
@@ -637,13 +669,13 @@ struct Dashboard: View {
                             .disabled(store.connectionCredential.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                       && store.openRouterStandardKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     } else {
-                        if [.cursor, .claude].contains(store.connectionProvider) {
+                        if store.connectionProvider == .cursor {
                             Text("Cookie header or session token").font(.caption).foregroundStyle(.secondary)
                         } else {
                             Toggle("Paste Cookie header", isOn: $store.connectionUsesCookie).toggleStyle(.checkbox)
                                 .disabled([AccountOrigin.copilot, .grok, .codex].contains(store.connectionProvider))
                         }
-                        SecureField(store.connectionUsesCookie || [.cursor, .claude].contains(store.connectionProvider) ? "Cookie header or session token" : "API key or access token", text: $store.connectionCredential)
+                        SecureField(store.connectionUsesCookie || store.connectionProvider == .cursor ? "Cookie header or session token" : "API key or access token", text: $store.connectionCredential)
                             .textFieldStyle(.roundedBorder).accessibilityLabel("Provider credential")
                         Button("Save & connect") { store.saveConnectionCredential() }
                             .disabled(store.connectionCredential.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -757,14 +789,14 @@ struct Dashboard: View {
     }
     private var connectionInstructions: String {
         if connectionUsesProxy {
-            return "\(store.connectionProvider.title) is read from CLIProxyAPI. Sign in to it there; set this provider to Direct in Preferences → Quota source to connect here instead."
+            return "\(store.connectionProvider.title) is currently read from CLIProxyAPI. Choose Connect directly to use a local sign-in or saved credential here."
         }
         switch store.connectionProvider {
         case .codex: return "Reads the Codex CLI's sign-in (~/.codex/auth.json) without changing it, or paste an access token below."
         case .copilot: return "Authorize a new GitHub device sign-in. The code appears here; finish approval in your browser."
         case .warp: return "Open Warp in your default browser to sign in, or use a Warp API key if browser cookies cannot read usage."
-        case .antigravity: return "Sign into the Antigravity app. Quotas are read from its authenticated local Connect API."
-        case .grok: return "Grok billing requires a Grok CLI access token; cookie-only billing is no longer supported by Grok."
+        case .antigravity: return "Uses the official Antigravity CLI (agy acp) on demand for plan and model status. Sign in with `agy acp --login` in Terminal. Quotas are not exposed by ACP—run /usage in agy."
+        case .grok: return "Grok billing requires a Grok CLI access token. Paste it below if one is not already saved; browser cookies cannot read billing."
         case .opencode: return "Open the OpenCode Console in your default browser, or paste a Go API key. Choose a workspace ID if needed."
         case .zed: return "Use your default browser's Zed sign-in and save its Cookie header to read predictions and token spend. The editor's Keychain is not accessed."
         case .factory: return "Open Factory in your default browser, or paste your Factory API key."
@@ -774,7 +806,7 @@ struct Dashboard: View {
             case "desktop": return "Reads Cursor.app's local sign-in. Sign into the editor, then refresh."
             default: return "Paste a Cookie header or WorkosCursorSessionToken value and choose Save & connect."
             }
-        case .claude: return "Open Claude in your default browser and save its Cookie header to read subscription quotas."
+        case .claude: return "Uses Claude Code's native statusLine hook (~/.claude/settings.json) to capture local 5-hour and 7-day rate limits during active sessions. Never reads OAuth tokens or claude.ai cookies, and preserves any existing statusLine command."
         case .openrouter: return "Add both keys for full insights: a Management Key (credits, 30d tokens/cache & key caps) and a Standard API Key (global model & app rankings)."
         default: return ""
         }
@@ -783,9 +815,11 @@ struct Dashboard: View {
         if connectionUsesProxy { return "Open CLIProxyAPI" }
         switch store.connectionProvider {
         case .codex: return "Check Codex CLI sign-in"
+        case .claude: return store.claudeHookInstalled ? "Check statusLine snapshot" : "Install statusLine hook"
+        case .grok: return "Check Grok access token"
         case .openrouter: return "Open OpenRouter management keys"
         case .copilot: return "Sign in with GitHub"
-        case .antigravity: return "Open Antigravity to sign in"
+        case .antigravity: return "Check Antigravity ACP sign-in"
         case .cursor where store.cursorSource == "desktop": return "Open Cursor to sign in"
         case .cursor where store.cursorSource == "browser": return "Connect from default browser"
         default: return "Open \(store.connectionProvider.title) in default browser"

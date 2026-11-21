@@ -137,26 +137,25 @@ enum TransportTests {
                 case ("grok-index", "https://cli-chat-proxy.grok.com/v1/billing?format=credits"):
                     guard json["method"] as? String == "GET", headers["x-xai-token-auth"] == "xai-grok-cli" else { throw URLError(.badServerResponse) }
                     return (200, ["status_code": 200, "body": ["config": ["creditUsagePercent": 40, "currentPeriod": ["type": "USAGE_PERIOD_TYPE_WEEKLY"], "prepaidBalance": ["val": "500"]]]])
-                case ("claude-index", "https://api.anthropic.com/api/oauth/usage"):
-                    guard json["method"] as? String == "GET", headers["anthropic-beta"] == "oauth-2025-04-20" else { throw URLError(.badServerResponse) }
-                    return (200, ["status_code": 200, "body": ["five_hour": ["utilization": 30, "resets_at": "2026-11-15T21:00:00Z"], "seven_day": ["utilization": 10]]])
-                case ("claude-index", _), ("grok-index", _): throw URLError(.unsupportedURL)
+                case ("grok-index", _): throw URLError(.unsupportedURL)
                 default: return (200, ["status_code": 401, "body": "expired"])
                 }
             }
             let multi = try await proxy.accounts()
-            check(multi.compactMap(\.proxyOrigin).count == 2 && multi.first { $0.provider == "gemini" }?.proxyOrigin == nil
-                  && multi.first { $0.provider == "antigravity" }?.proxyOrigin == nil, "proxy credentials map only to supported providers")
+            check(multi.compactMap(\.proxyOrigin).count == 1 && multi.first { $0.provider == "gemini" }?.proxyOrigin == nil
+                  && multi.first { $0.provider == "antigravity" }?.proxyOrigin == nil
+                  && multi.first { $0.provider == "claude" }?.proxyOrigin == nil, "proxy credentials map only to supported providers")
             let grokProxy = try await proxy.quota(for: multi.first { $0.provider == "xai" }!)
             check(grokProxy.providerName == "Grok" && grokProxy.windows.first?.remaining == 60 && grokProxy.facts.first?.value == "$5.00", "Grok quota through the proxy")
-            let claudeProxy = try await proxy.quota(for: multi.first { $0.provider == "claude" }!)
-            check(claudeProxy.providerName == "Claude" && claudeProxy.windows.map(\.remaining) == [70, 90], "Claude quota through the proxy")
+            do {
+                _ = try await proxy.quota(for: multi.first { $0.provider == "claude" }!)
+                check(false, "Claude proxy credentials are rejected")
+            } catch { check(true, "Claude proxy credentials are rejected") }
             do {
                 _ = try await proxy.quota(for: multi.first { $0.authIndex == "ag-index" }!)
                 check(false, "Antigravity proxy credentials are rejected")
             } catch { check(true, "Antigravity proxy credentials are rejected") }
-            var wrongTarget = multi.first { $0.provider == "claude" }!
-            wrongTarget = Account(id: "x", name: "x", email: "x", provider: "claude", authIndex: "other-index", accountID: nil, disabled: false, plan: "Subscription")
+            let wrongTarget = Account(id: "x", name: "x", email: "x", provider: "xai", authIndex: "other-index", accountID: nil, disabled: false, plan: "Subscription")
             do {
                 _ = try await proxy.quota(for: wrongTarget)
                 check(false, "expired proxy session is reported")
@@ -186,10 +185,6 @@ enum TransportTests {
                 case "/console/api/go/status":
                     guard request.value(forHTTPHeaderField: "x-org-id") == "org_fixture", request.value(forHTTPHeaderField: "Cookie") == "opencode=fixture" else { throw URLError(.badServerResponse) }
                     return (200, ["access": ["meters": ["fiveHour": ["usagePercent": 0.25], "week": ["usagePercent": 0.5]]]])
-                case "/api/organizations": return (200, [["uuid": "org-claude"]])
-                case "/api/organizations/org-claude/usage":
-                    guard request.value(forHTTPHeaderField: "Cookie") == "claude=fixture" else { throw URLError(.userAuthenticationRequired) }
-                    return (200, ["five_hour": ["utilization": 20]])
                 case "/v1/billing":
                     guard request.url?.host == "cli-chat-proxy.grok.com", request.value(forHTTPHeaderField: "Authorization") == "Bearer grok-fixture" else { throw URLError(.badServerResponse) }
                     return (200, ["config": ["creditUsagePercent": 35, "currentPeriod": ["type": "weekly"]]])
@@ -216,8 +211,6 @@ enum TransportTests {
                 _ = try await independent.additional(.opencode, cookie: "opencode=fixture", workspaceID: "org_other")
                 check(false, "inaccessible workspace never silently switches accounts")
             } catch { check(true, "inaccessible workspace never silently switches accounts") }
-            let claude = try await independent.additional(.claude, cookie: "claude=fixture")
-            check(claude.windows.first?.remaining == 80 && claude.origin == .claude, "Claude uses direct cookies rather than proxy")
             let directGrok = try await independent.additional(.grok, key: "grok-fixture")
             check(directGrok.windows.first?.remaining == 65 && directGrok.origin == .grok, "Grok uses direct bearer rather than proxy")
             let device = try await independent.githubDeviceCode()

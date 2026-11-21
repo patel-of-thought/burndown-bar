@@ -1,136 +1,166 @@
 import Foundation
-import Security
-import CryptoKit
+import Darwin
 
-struct LocalAntigravityProcess {
-    let pid: Int
-    let csrf: String
-    let extensionPort: Int?
-    static func parse(_ output: String, uid: UInt32 = getuid()) -> [LocalAntigravityProcess] {
-        let entries = output.split(separator: "\n").compactMap { line -> (uid: UInt32, pid: Int, parent: Int, command: String)? in
-            let parts = line.split(maxSplits: 3, whereSeparator: \.isWhitespace)
-            guard parts.count == 4, let user = UInt32(parts[0]), let pid = Int(parts[1]), let parent = Int(parts[2]) else { return nil }
-            return (user, pid, parent, String(parts[3]))
-        }
-        let indexed = Dictionary(entries.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
-        return entries.compactMap { entry in
-            let command = entry.command.lowercased()
-            guard entry.uid == uid, command.contains("antigravity"), command.contains("language_server"),
-                  !command.contains("codexbar"), command.contains("/antigravity.app/") else { return nil }
-            var parent = entry.parent, visited = Set<Int>()
-            while let ancestor = indexed[parent], visited.insert(parent).inserted {
-                guard !ancestor.command.lowercased().contains("codexbar") else { return nil }
-                parent = ancestor.parent
+final class AntigravityACPClient {
+    static func resolveBinary(environment: [String: String] = ProcessInfo.processInfo.environment,
+                              homeDirectory: String = NSHomeDirectory(),
+                              fileManager: FileManager = .default) -> String? {
+        var candidates: [String] = []
+        if let path = environment["PATH"] {
+            for entry in path.split(separator: ":") where !entry.isEmpty {
+                candidates.append(URL(fileURLWithPath: String(entry)).appendingPathComponent("agy").path)
             }
-            guard let token = flag("--csrf_token", in: entry.command), !token.isEmpty else { return nil }
-            return LocalAntigravityProcess(pid: entry.pid, csrf: token, extensionPort: flag("--extension_server_port", in: entry.command).flatMap(Int.init))
         }
-    }
-    static func flag(_ key: String, in command: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: NSRegularExpression.escapedPattern(for: key) + #"(?:=|\s+)([^\s]+)"#),
-              let match = regex.firstMatch(in: command, range: NSRange(command.startIndex..., in: command)),
-              let range = Range(match.range(at: 1), in: command) else { return nil }
-        return String(command[range]).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-    }
-}
-
-private final class LocalAntigravityDelegate: NSObject, URLSessionTaskDelegate {
-    let port: Int
-    private var pin: Data?
-    private let lock = NSLock()
-    init(port: Int) { self.port = port }
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
-    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
-                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        let space = challenge.protectionSpace
-        guard space.host == "127.0.0.1", space.port == port,
-              space.authenticationMethod == NSURLAuthenticationMethodServerTrust, let trust = space.serverTrust,
-              let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate], let leaf = chain.first else {
-            completionHandler(.performDefaultHandling, nil); return
+        candidates.append(contentsOf: [
+            URL(fileURLWithPath: homeDirectory).appendingPathComponent(".local/bin/agy").path,
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+        ])
+        var seen = Set<String>()
+        for candidate in candidates where seen.insert(candidate).inserted {
+            if fileManager.isExecutableFile(atPath: candidate) { return candidate }
         }
-        // This delegate is created only for an owned, discovered Antigravity process port.
-        // Its generated local certificate is pinned for this connection; no remote TLS policy changes.
-        let fingerprint = Data(SHA256.hash(data: SecCertificateCopyData(leaf) as Data))
-        lock.lock()
-        let accepted = pin == nil || pin == fingerprint
-        if pin == nil { pin = fingerprint }
-        lock.unlock()
-        completionHandler(accepted ? .useCredential : .cancelAuthenticationChallenge, accepted ? URLCredential(trust: trust) : nil)
+        return nil
     }
-}
 
-final class AntigravityLocalClient {
     func fetch() async throws -> Account {
-        let processes = LocalAntigravityProcess.parse(try await Self.command("/bin/ps", ["-ax", "-o", "uid=,pid=,ppid=,command="]))
-        guard !processes.isEmpty else {
-            throw SubscriptionError.message("Open Antigravity and sign in. Its local service must be running to read usage.")
+        guard let binary = Self.resolveBinary() else {
+            throw SubscriptionError.message("Antigravity CLI (agy) was not found. Install agy and sign in with `agy acp --login`, then click Refresh.")
         }
-        for process in processes.prefix(3) {
-            let listing = try await Self.command("/usr/sbin/lsof", ["-nP", "-a", "-p", String(process.pid), "-iTCP", "-sTCP:LISTEN", "-Fn"])
-            let ports = Self.ports(listing)
-            for port in ports.prefix(5) {
-                if let result = try? await fetch(port: port, csrf: process.csrf) { return result }
-            }
-        }
-        throw SubscriptionError.message("Antigravity's local quota service did not respond. Reopen the app and refresh.")
-    }
-    private func fetch(port: Int, csrf: String) async throws -> Account {
-        let settings = URLSessionConfiguration.ephemeral
-        settings.timeoutIntervalForRequest = 2; settings.timeoutIntervalForResource = 3
-        settings.connectionProxyDictionary = [:]; settings.urlCache = nil; settings.httpShouldSetCookies = false
-        let delegate = LocalAntigravityDelegate(port: port)
-        let session = URLSession(configuration: settings, delegate: delegate, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        let base = "https://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/"
-        @Sendable func call(_ method: String, body: JSON) async throws -> JSON {
-            var request = URLRequest(url: URL(string: base + method)!)
-            request.httpMethod = "POST"; request.httpBody = try JSONSerialization.data(withJSONObject: body)
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
-            request.setValue(csrf, forHTTPHeaderField: "X-Codeium-Csrf-Token")
-            let (data, response) = try await session.data(for: request)
-            guard (response as? HTTPURLResponse)?.statusCode == 200, let json = try JSONSerialization.jsonObject(with: data) as? JSON else { throw URLError(.badServerResponse) }
-            return json
-        }
-        let metadata: JSON = ["metadata": ["ideName": "antigravity", "extensionName": "antigravity", "ideVersion": "unknown", "locale": "en"]]
-        async let identity = try? call("GetUserStatus", body: metadata)
-        var account: Account
-        do { account = try AdditionalParsers.antigravity(await call("RetrieveUserQuotaSummary", body: ["forceRefresh": true])) }
-        catch {
-            guard let user = await identity else { throw error }
-            account = try AdditionalParsers.antigravity(user)
-        }
-        if let identity = await identity, let user = identity["userStatus"] as? JSON {
-            let original = account
-            account = AdditionalParsers.withIdentity(account, email: string(user["email"]))
-            account.windows = original.windows; account.updatedAt = original.updatedAt
-            let info = ((user["planStatus"] as? JSON)?["planInfo"] as? JSON) ?? [:]
-            account.plan = string(info["planDisplayName"] ?? info["planName"] ?? (user["userTier"] as? JSON)?["name"]) ?? original.plan
-        }
-        account.details = ProviderDetails(source: "Antigravity local API", version: SubscriptionClient.appVersion("/Applications/Antigravity.app"),
-                                         dashboardURL: URL(string: AccountOrigin.antigravity.dashboard))
-        return account
-    }
-    static func ports(_ listing: String) -> [Int] {
-        Array(Set(listing.split(separator: "\n").compactMap { line -> Int? in
-            guard line.hasPrefix("n"), let colon = line.lastIndex(of: ":"), let port = Int(line[line.index(after: colon)...]), (1024...65535).contains(port) else { return nil }
-            return port
-        })).sorted()
-    }
-    static func command(_ path: String, _ arguments: [String]) async throws -> String {
-        try await Task.detached(priority: .utility) {
-            let process = Process(), output = Pipe()
-            process.executableURL = URL(fileURLWithPath: path); process.arguments = arguments
-            process.standardOutput = output; process.standardError = FileHandle.nullDevice; process.standardInput = FileHandle.nullDevice
-            try process.run()
-            let cancellation = DispatchWorkItem { if process.isRunning { process.terminate() } }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 4, execute: cancellation)
-            defer { cancellation.cancel() }
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard data.count < 4_000_000 else { throw SubscriptionError.message("The local process list was too large.") }
-            return String(data: data, encoding: .utf8) ?? ""
+        let clientVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        return try await Task.detached(priority: .utility) {
+            try Self.runACP(binary: binary, clientVersion: clientVersion)
         }.value
+    }
+
+    private static func runACP(binary: String, clientVersion: String) throws -> Account {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("burndownbar-acp-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let process = Process()
+            let inputPipe = Pipe()
+            let outputPipe = Pipe()
+            process.executableURL = URL(fileURLWithPath: binary)
+            process.arguments = ["acp", "--disable-telemetry"]
+            process.currentDirectoryURL = tempDir
+            process.standardInput = inputPipe
+            process.standardOutput = outputPipe
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            try? inputPipe.fileHandleForReading.close()
+            try? outputPipe.fileHandleForWriting.close()
+
+            defer {
+                try? inputPipe.fileHandleForWriting.close()
+                try? outputPipe.fileHandleForReading.close()
+                if process.isRunning {
+                    process.terminate()
+                    let stopDeadline = Date().addingTimeInterval(2)
+                    while process.isRunning && Date() < stopDeadline {
+                        Thread.sleep(forTimeInterval: 0.05)
+                    }
+                    if process.isRunning {
+                        kill(process.processIdentifier, SIGKILL)
+                    }
+                }
+                process.waitUntilExit()
+            }
+
+            let writer = inputPipe.fileHandleForWriting
+            let readerFD = outputPipe.fileHandleForReading.fileDescriptor
+            var buffer = Data()
+            let deadline = Date().addingTimeInterval(45)
+
+            func send(_ object: JSON) throws {
+                var data = try JSONSerialization.data(withJSONObject: object)
+                data.append(0x0A)
+                try writer.write(contentsOf: data)
+            }
+
+            func readLine() throws -> Data {
+                while true {
+                    if let newline = buffer.firstIndex(of: 0x0A) {
+                        let line = buffer[..<newline]
+                        buffer.removeSubrange(...newline)
+                        return Data(line)
+                    }
+                    let remaining = deadline.timeIntervalSinceNow
+                    guard remaining > 0 else {
+                        throw SubscriptionError.message("Antigravity ACP timed out. Check your connection or run `agy acp --login`, then refresh.")
+                    }
+                    var pollFD = pollfd(fd: readerFD, events: Int16(POLLIN), revents: 0)
+                    let timeoutMs = Int32(min(max(remaining * 1000, 50), 1000))
+                    let ready = poll(&pollFD, 1, timeoutMs)
+                    if ready == 0 { continue }
+                    if ready < 0 {
+                        if errno == EINTR { continue }
+                        throw SubscriptionError.message("Antigravity ACP stream closed unexpectedly.")
+                    }
+                    var chunk = [UInt8](repeating: 0, count: 65536)
+                    let count = read(readerFD, &chunk, chunk.count)
+                    if count <= 0 {
+                        throw SubscriptionError.message("Antigravity ACP exited before responding. Sign in with `agy acp --login` and refresh.")
+                    }
+                    buffer.append(contentsOf: chunk.prefix(count))
+                    if buffer.count > 4_000_000 {
+                        throw SubscriptionError.message("Antigravity ACP response was too large.")
+                    }
+                }
+            }
+
+            func receive(requestID: Int) throws -> JSON {
+                while true {
+                    let line = try readLine()
+                    guard !line.isEmpty,
+                          let message = try? JSONSerialization.jsonObject(with: line) as? JSON else {
+                        continue
+                    }
+                    if message["method"] != nil, let incomingID = message["id"] {
+                        try send([
+                            "jsonrpc": "2.0",
+                            "id": incomingID,
+                            "error": ["code": -32601, "message": "Unsupported client method"],
+                        ])
+                        continue
+                    }
+                    if let id = message["id"] as? Int, id == requestID, message["method"] == nil {
+                        if let error = message["error"] as? JSON {
+                            let code = string(error["code"]) ?? "unknown"
+                            throw SubscriptionError.message("Antigravity ACP sign-in required or unavailable (code \(code)). Run `agy acp --login` in Terminal, then click Refresh.")
+                        }
+                        guard let result = message["result"] as? JSON else {
+                            throw SubscriptionError.message("Antigravity ACP returned an unexpected response.")
+                        }
+                        return result
+                    }
+                }
+            }
+
+            try send([
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": [
+                    "protocolVersion": 1,
+                    "clientCapabilities": [:],
+                    "clientInfo": ["name": "burndownbar", "version": clientVersion],
+                ],
+            ])
+            let initialization = try receive(requestID: 1)
+
+            try send([
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": [
+                    "cwd": tempDir.path,
+                    "mcpServers": [],
+                ],
+            ])
+            let session = try receive(requestID: 2)
+
+            return try AdditionalParsers.antigravityACP(initialization: initialization, session: session)
     }
 }

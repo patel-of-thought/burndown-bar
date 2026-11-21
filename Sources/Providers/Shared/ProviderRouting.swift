@@ -16,9 +16,9 @@ extension SubscriptionClient {
         case .codex:
             (account, source) = try await fetchCodex(credentials: suppliedCodex)
         case .antigravity:
-            return try await AntigravityLocalClient().fetch()
+            return try await AntigravityACPClient().fetch()
         case .claude:
-            (account, source) = try await fetchClaude(cookie: suppliedCookie)
+            return try fetchClaude()
         case .grok:
             (account, source) = try await fetchGrok(key: suppliedKey)
         case .openrouter:

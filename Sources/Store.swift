@@ -71,6 +71,7 @@ enum DashboardSection: String, CaseIterable, Identifiable {
     private var timer: Timer?
     private var lastAttempt: Date?
     private var refreshQueued = false
+    private var queuedIncludeOnDemand = false
     private let subscriptions = SubscriptionClient()
     private let artificialAnalysisClient = ArtificialAnalysisClient()
     private let jevClient = JevClassifierClient()
@@ -82,7 +83,10 @@ enum DashboardSection: String, CaseIterable, Identifiable {
         cursorSource = ["browser", "manual", "desktop"].contains(savedCursorSource) ? savedCursorSource : "browser"
         additionalEnabled = UserDefaults.standard.dictionary(forKey: "additionalEnabled") as? [String: Bool] ?? [:]
         let savedQuotaSources = UserDefaults.standard.dictionary(forKey: "quotaSources") as? [String: String] ?? [:]
-        quotaSources = savedQuotaSources
+        // Older installs could save per-provider overrides while the implicit shared source was Proxy.
+        quotaSources = !savedQuotaSources.isEmpty && savedQuotaSources["default"] == nil
+            ? savedQuotaSources.merging(["default": QuotaSource.proxy.rawValue], uniquingKeysWith: { saved, _ in saved })
+            : savedQuotaSources
         workspaceID = UserDefaults.standard.string(forKey: "opencodeWorkspace") ?? ""
         privacy = UserDefaults.standard.bool(forKey: "privacy")
         developerMode = UserDefaults.standard.bool(forKey: "developerMode")
@@ -204,7 +208,7 @@ enum DashboardSection: String, CaseIterable, Identifiable {
             signInMessage = nil
         }
         connectionProvider = origin
-        connectionUsesCookie = [.cursor, .zed, .opencode, .claude].contains(origin)
+        connectionUsesCookie = [.cursor, .zed, .opencode].contains(origin)
         settingsVisible = false
         connectionVisible = true
     }
@@ -213,7 +217,7 @@ enum DashboardSection: String, CaseIterable, Identifiable {
         settingsVisible = connectionReturnsToPreferences
     }
     var sharedQuotaSource: QuotaSource {
-        quotaSources["default"].flatMap(QuotaSource.init(rawValue:)) ?? .proxy
+        quotaSources["default"].flatMap(QuotaSource.init(rawValue:)) ?? .direct
     }
     func quotaSource(for origin: AccountOrigin) -> QuotaSource {
         guard origin.supportsProxy && sharedQuotaSource == .proxy else { return .direct }
@@ -229,6 +233,12 @@ enum DashboardSection: String, CaseIterable, Identifiable {
         if source == .proxy { quotaSources.removeValue(forKey: origin.rawValue) }
         else { quotaSources[origin.rawValue] = source.rawValue }
         providersChanged()
+    }
+    func useDirectConnection(_ origin: AccountOrigin) {
+        guard origin.supportsProxy else { connect(origin); return }
+        if quotaSource(for: origin) != .direct { setQuotaSource(.direct, for: origin) }
+        if !isEnabled(origin) { setEnabled(origin, true) }
+        connect(origin)
     }
     func usesProxy(_ origin: AccountOrigin) -> Bool { origin.supportsProxy && isEnabled(origin) && quotaSource(for: origin) == .proxy }
     func usesDirect(_ origin: AccountOrigin) -> Bool { isEnabled(origin) && !(origin.supportsProxy && quotaSource(for: origin) == .proxy) }
@@ -246,24 +256,33 @@ enum DashboardSection: String, CaseIterable, Identifiable {
                 guard let self else { return }
                 self.now = Date()
                 if self.lastAttempt.map({ Date().timeIntervalSince($0) >= Double(self.interval) }) ?? true {
-                    await self.refresh()
+                    await self.refresh(includeOnDemand: false)
                 }
             }
         }
-        Task { await refresh() }
+        Task { await refresh(includeOnDemand: false) }
     }
-    func refresh() async {
-        guard !refreshing else { refreshQueued = true; return }
+    func refresh(includeOnDemand: Bool = true) async {
+        guard !refreshing else {
+            refreshQueued = true
+            queuedIncludeOnDemand = queuedIncludeOnDemand || includeOnDemand
+            return
+        }
         refreshing = true
         lastAttempt = Date()
         defer {
             refreshing = false; now = Date(); statusChanged?()
-            if refreshQueued { refreshQueued = false; Task { await refresh() } }
+            if refreshQueued {
+                let nextIncludeOnDemand = queuedIncludeOnDemand
+                refreshQueued = false
+                queuedIncludeOnDemand = false
+                Task { await refresh(includeOnDemand: nextIncludeOnDemand) }
+            }
         }
         accounts.removeAll { !shouldShow($0) }
         async let cursorRead: Void = refreshDirect(.cursor, enabled: cursorEnabled)
         async let factoryRead: Void = refreshDirect(.factory, enabled: droidEnabled)
-        async let remainingRead: Void = refreshAdditional()
+        async let remainingRead: Void = refreshAdditional(includeOnDemand: includeOnDemand)
         await refreshProxy()
         _ = await (cursorRead, factoryRead, remainingRead)
         if section == .rankings { await refreshArtificialAnalysis() }
@@ -354,11 +373,12 @@ enum DashboardSection: String, CaseIterable, Identifiable {
         else { additionalEnabled[origin.rawValue] = enabled }
         providersChanged()
     }
-    private func refreshAdditional() async {
+    private func refreshAdditional(includeOnDemand: Bool) async {
         let origins = AccountOrigin.additional.filter { usesDirect($0) }
         for origin in origins where !accounts.contains(where: { $0.origin == origin }) { accounts.append(SubscriptionClient.placeholder(origin)) }
+        let fetchOrigins = origins.filter { includeOnDemand || $0 != .antigravity }
         await withTaskGroup(of: (AccountOrigin, Result<Account, Error>).self) { group in
-            for origin in origins {
+            for origin in fetchOrigins {
                 group.addTask { [subscriptions] in
                     do { return (origin, .success(try await subscriptions.additional(origin))) }
                     catch { return (origin, .failure(error)) }
@@ -379,19 +399,72 @@ enum DashboardSection: String, CaseIterable, Identifiable {
         signInMessage = nil
         if origin.supportsProxy && quotaSource(for: origin) == .proxy { openProxy(); return }
         if origin == .codex {
-            signInMessage = "Run codex login in a terminal, then refresh here, or paste an access token below."
+            do {
+                let session = try SubscriptionCredentials.codex()
+                signInMessage = "Found \(session.source). Checking Codex usage…"
+            } catch {
+                signInMessage = error.localizedDescription
+            }
             Task { await refresh() }
             return
         }
         if origin == .copilot { signInCopilot(); return }
         if origin == .antigravity {
-            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: "/Applications/Antigravity.app"), configuration: .init()) { _, _ in }
-            signInMessage = "Sign into Antigravity, then refresh here. Usage is read from its local service."
+            guard AntigravityACPClient.resolveBinary() != nil else {
+                signInMessage = "Antigravity CLI (agy) was not found. Install agy and run `agy acp --login` in Terminal, then check again."
+                return
+            }
+            if !isEnabled(.antigravity) { setEnabled(.antigravity, true) }
+            if !accounts.contains(where: { $0.origin == .antigravity }) {
+                accounts.append(SubscriptionClient.placeholder(.antigravity))
+            }
+            signingIn = true
+            signInMessage = "Checking Antigravity ACP sign-in (this can take ~20 seconds)…"
+            loginTask = Task {
+                defer { signingIn = false; loginTask = nil }
+                do {
+                    let account = try await subscriptions.additional(.antigravity)
+                    if let index = accounts.firstIndex(where: { $0.origin == .antigravity }) {
+                        accounts[index] = account
+                    } else if usesDirect(.antigravity) {
+                        accounts.append(account)
+                    }
+                    signInMessage = "Connected via Antigravity ACP (\(account.plan))."
+                    statusChanged?()
+                } catch is CancellationError {
+                    signInMessage = "Antigravity ACP check cancelled."
+                } catch {
+                    let message = SubscriptionClient.message(error, provider: "Antigravity")
+                    if let index = accounts.firstIndex(where: { $0.origin == .antigravity }) {
+                        accounts[index].error = message
+                    }
+                    signInMessage = message
+                    statusChanged?()
+                }
+            }
             return
         }
         if origin == .grok {
-            signInMessage = "Sign in using the Grok CLI, then enter its access token below. Grok's billing endpoint no longer accepts cookies alone."
-            NSWorkspace.shared.open(URL(string: origin.dashboard)!)
+            if SubscriptionCredentials.providerKey(.grok) != nil {
+                signInMessage = "Found a Grok access token. Checking usage…"
+                Task { await refresh() }
+                return
+            }
+            signInMessage = "No Grok access token found. Sign in with the Grok CLI, then paste its access token below. Grok's billing endpoint does not accept browser cookies."
+            return
+        }
+        if origin == .claude {
+            let client = ClaudeStatusLineClient()
+            if !client.isHookInstalled() {
+                installClaudeStatusLineHook()
+                return
+            }
+            if client.hasSnapshot() {
+                signInMessage = "Found Claude Code statusLine snapshot. Checking usage…"
+                Task { await refresh() }
+            } else {
+                signInMessage = "Claude Code statusLine hook is installed. Send a prompt in Claude Code to capture rate limits, then check again."
+            }
             return
         }
         if origin == .openrouter {
@@ -482,7 +555,7 @@ enum DashboardSection: String, CaseIterable, Identifiable {
                 setEnabled(.openrouter, true)
                 return
             }
-            let useCookie = [.cursor, .claude].contains(origin) || connectionUsesCookie
+            let useCookie = origin == .cursor || connectionUsesCookie
             var value = connectionCredential.trimmingCharacters(in: .whitespacesAndNewlines)
             if useCookie && value.lowercased().hasPrefix("cookie:") { value = String(value.dropFirst(7)).trimmingCharacters(in: .whitespaces) }
             try SubscriptionCredentials.save(value, account: "\(origin.rawValue)-\(useCookie ? "cookie" : "key")")
@@ -492,6 +565,25 @@ enum DashboardSection: String, CaseIterable, Identifiable {
             signInMessage = "Saved in BurndownBar's Keychain. Checking usage…"
             setEnabled(origin, true)
         } catch { signInMessage = error.localizedDescription }
+    }
+    var claudeHookInstalled: Bool {
+        ClaudeStatusLineClient().isHookInstalled()
+    }
+    func installClaudeStatusLineHook() {
+        do {
+            signInMessage = try ClaudeStatusLineClient().installHook()
+            setEnabled(.claude, true)
+        } catch {
+            signInMessage = error.localizedDescription
+        }
+    }
+    func removeClaudeStatusLineHook() {
+        do {
+            signInMessage = try ClaudeStatusLineClient().removeHook()
+            Task { await refresh() }
+        } catch {
+            signInMessage = error.localizedDescription
+        }
     }
     var openRouterHasManagementKey: Bool {
         SubscriptionCredentials.namedKey(account: "openrouter-key", variable: "OPENROUTER_MANAGEMENT_KEY") != nil
@@ -510,7 +602,7 @@ enum DashboardSection: String, CaseIterable, Identifiable {
             accounts.append(SubscriptionClient.placeholder(origin))
         }
         if tab != "Overview" && !providers.contains(tab) { tab = "Overview" }
-        Task { await refresh() }
+        Task { await refresh(includeOnDemand: false) }
     }
     static func message(for error: Error) -> String {
         if let error = error as? URLError {

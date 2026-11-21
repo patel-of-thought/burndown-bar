@@ -40,7 +40,6 @@ enum ProviderCookiePolicy {
         case .opencode: return ["opencode.ai"]
         case .zed: return ["zed.dev"]
         case .warp: return ["warp.dev"]
-        case .claude: return ["claude.ai"]
         case .grok: return ["grok.com"]
         default: return []
         }

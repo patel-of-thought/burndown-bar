@@ -82,11 +82,6 @@ final class ProxyClient {
             if let balance = parsed.details?.extraBalanceUSD {
                 result.facts = [UsageFact(label: "Prepaid balance", value: balance.formatted(.currency(code: "USD")))]
             }
-        case .claude:
-            let headers = ["Authorization": "Bearer $TOKEN$", "Content-Type": "application/json", "anthropic-beta": "oauth-2025-04-20",
-                           "User-Agent": "claude-cli/2.1.280 (external, cli)"]
-            result.windows = QuotaParser.claude(try await call(account, url: "https://api.anthropic.com/api/oauth/usage", headers: headers))
-            guard !result.windows.isEmpty else { throw ProxyError.message("Claude did not return subscription usage windows.") }
         default:
             throw ProxyError.message("CLIProxyAPI does not provide quota for this account type. Connect it in Connections.")
         }

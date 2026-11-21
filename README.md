@@ -85,7 +85,7 @@ A lightweight, native macOS menu-bar app for tracking AI coding subscriptions, t
 | **Copilot** | GitHub device authorization flow or `COPILOT_GITHUB_TOKEN` | Premium/chat quotas, unlimited status, reported credits |
 | **Warp** | Browser cookie or Warp API key | AI credits, bonus grants, bonus expiration |
 | **Zed** | Browser cookie handoff or saved credential | Edit predictions, billing cycle, token spend/budget |
-| **Claude** | CLIProxyAPI, or Direct browser cookie | 5-hour, weekly, and per-model subscription limits |
+| **Claude** | Direct Claude Code sign-in (read-only) or browser cookie; optional CLIProxyAPI | 5-hour, weekly, and per-model subscription limits |
 | **Grok** | CLIProxyAPI, or Direct Grok CLI access token | Credit/product quotas, monthly/on-demand allowance, prepaid balance |
 
 ---
@@ -163,7 +163,8 @@ Credentials saved in the UI are stored in macOS Keychain (`local.burndownbar`), 
 ### Cursor Browser Cookie Import & CLIProxyAPI
 
 - **Cursor**: Defaults to reading `WorkosCursorSessionToken` read-only from your macOS default browser profile (Chrome, Chromium, Brave, Edge, Arc, Vivaldi, Opera, Comet, Firefox, or Safari). Browser cookies stay in memory and are never written to BurndownBar's Keychain. Manual cookie and desktop sign-in modes are also available in **Cursor → Connection**.
-- **CLIProxyAPI**: Under **Preferences → Quota source**, **Codex**, **Grok**, and **Claude** can read through CLIProxyAPI (`~/Library/Application Support/com.cpa.gui/config.toml`) or connect directly.
+- **Direct connections**: New installs use Direct for Codex, Grok, and Claude. Codex reads its CLI sign-in, Claude reads its Claude Code sign-in, and Grok uses a saved Grok CLI access token. Open a provider's **Connection** screen to check or enter credentials. An existing saved quota source choice is preserved.
+- **CLIProxyAPI**: To use the proxy, choose **Preferences → Quota source → CLIProxyAPI** and select it for each provider (`~/Library/Application Support/com.cpa.gui/config.toml`).
 
 ---
 

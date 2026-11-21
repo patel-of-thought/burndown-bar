@@ -156,9 +156,11 @@ enum SelfTests {
               "Antigravity always uses its local connection")
         check(routing.usesDirect(.cursor) && routing.usesDirect(.factory) && !routing.usesProxy(.cursor),
               "proxy mode preserves independent provider connections")
-        routing.setQuotaSource(.direct, for: .claude)
         check(routing.usesDirect(.claude) && !routing.usesProxy(.claude)
-              && routing.usesProxy(.codex) && routing.usesProxy(.grok),
+              && routing.quotaSource(for: .claude) == .direct,
+              "Claude always uses its local statusLine connection")
+        routing.setQuotaSource(.direct, for: .codex)
+        check(routing.usesDirect(.codex) && !routing.usesProxy(.codex) && routing.usesProxy(.grok),
               "proxy mode allows a direct choice for one provider")
         routing.setQuotaSource(.direct)
         check(AccountOrigin.proxyCapable.allSatisfy { routing.usesDirect($0) && !routing.usesProxy($0) },
@@ -167,15 +169,15 @@ enum SelfTests {
         check(!routing.usesProxy(.grok) && routing.quotaSources["grok"] == nil,
               "provider source controls do not change direct mode")
         routing.setQuotaSource(.proxy)
-        check(routing.usesDirect(.claude) && routing.usesProxy(.codex) && routing.usesProxy(.grok),
+        check(routing.usesDirect(.codex) && routing.usesProxy(.grok),
               "provider choice survives switching away from proxy mode")
-        routing.setQuotaSource(.proxy, for: .claude)
-        check(routing.usesProxy(.claude) && routing.quotaSources["claude"] == nil,
+        routing.setQuotaSource(.proxy, for: .codex)
+        check(routing.usesProxy(.codex) && routing.quotaSources["codex"] == nil,
               "restoring provider proxy choice removes its override")
         routing.additionalEnabled["claude"] = false
         check(!routing.usesDirect(.claude) && !routing.usesProxy(.claude), "hidden providers stay hidden with granular routing")
         routing.quotaSources = [:]
-        check(routing.sharedQuotaSource == .proxy, "shared source defaults to CLIProxyAPI")
+        check(routing.sharedQuotaSource == .direct, "new installs default to direct connections")
         check(QuotaSource.proxy.title == "CLIProxyAPI", "shared source uses the shorter display name")
         routing.settingsVisible = true
         routing.openConnectionSettings(.claude)
@@ -224,6 +226,7 @@ enum SelfTests {
               "account selection opens its provider section")
         var connectedProxy = Account.parse(["auth_index": "status-fixture", "type": "codex"])!
         connectedProxy.updatedAt = Date()
+        routing.setQuotaSource(.proxy)
         routing.accounts = [connectedProxy]
         check(routing.isProviderConnected(.codex), "proxy account status maps to its provider")
         routing.connectionError = "Proxy offline"

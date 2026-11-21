@@ -29,7 +29,7 @@ final class SubscriptionClient {
         let allowed = ["cursor.com", "api.factory.ai", "app.factory.ai", "status.factory.ai", "status.cursor.com",
                        "api.github.com", "app.warp.dev", "cloud.zed.dev", "opencode.ai", "openrouter.ai",
                        "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "github.com",
-                       "claude.ai", "cli-chat-proxy.grok.com", "grok.com", "chatgpt.com"]
+                       "claude.ai", "api.anthropic.com", "cli-chat-proxy.grok.com", "grok.com", "chatgpt.com"]
         guard let url = URL(string: url), url.scheme == "https", allowed.contains(url.host ?? "") else {
             throw SubscriptionError.message("The usage endpoint is invalid.")
         }
@@ -55,6 +55,20 @@ final class SubscriptionClient {
     }
 
     static func placeholder(_ origin: AccountOrigin) -> Account {
+        if origin == .antigravity {
+            return Account(id: "direct-\(origin.rawValue)", name: origin.title,
+                email: "Antigravity CLI", provider: origin.rawValue, authIndex: "",
+                accountID: nil, disabled: false, plan: "On-demand ACP", origin: origin,
+                details: ProviderDetails(
+                    source: "Antigravity ACP (on-demand)",
+                    warning: "Antigravity is checked only when you click Refresh or Check Antigravity ACP. Run /usage in the agy CLI for quota balances.",
+                    dashboardURL: URL(string: origin.dashboard)
+                ),
+                facts: [
+                    UsageFact(label: "Status", value: "Manual refresh only · click Refresh"),
+                    UsageFact(label: "Quotas", value: "Run /usage in agy"),
+                ])
+        }
         return Account(id: "direct-\(origin.rawValue)", name: origin.title,
             email: "\(origin.title) account", provider: origin.rawValue, authIndex: "",
             accountID: nil, disabled: false, plan: "Subscription", origin: origin,

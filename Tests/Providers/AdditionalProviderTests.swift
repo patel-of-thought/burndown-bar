@@ -57,26 +57,44 @@ enum AdditionalProviderTests {
         check(console.windows.last?.reset == date("2026-12-01T00:00:00Z"), "OpenCode month falls back to subscription end")
         rejected("OpenCode missing meters rejected") { _ = try AdditionalParsers.openCode(["access": NSNull()], console: true) }
 
-        let ag = try! AdditionalParsers.antigravity(["summary": ["groups": [["displayName": "Gemini", "buckets": [
-            ["bucketId": "weekly", "displayName": "Weekly", "remaining": ["case": "remainingFraction", "value": 0.75], "window": "weekly", "resetTime": "2026-11-20T00:00:00Z"],
-            ["bucketId": "disabled", "displayName": "Daily", "disabled": true, "remainingFraction": 1]]]]]], now: now)
-        check(ag.windows.count == 2 && ag.windows.first?.remaining == 75 && ag.windows.last?.remaining == nil, "Antigravity summary and disabled buckets")
-        check(ag.windows.first?.period == 604800 && ag.windows.first?.title == "Gemini · Weekly", "Antigravity quota cadence")
-        let agOld = try! AdditionalParsers.antigravity(["userStatus": ["email": "fixture@example.test", "cascadeModelConfigData": ["clientModelConfigs": [
-            ["label": "Claude", "quotaInfo": ["remainingFraction": 0.9, "resetTime": "2026-11-20T00:00:00Z"]]]]]])
-        check(agOld.email == "fixture@example.test" && agOld.windows.first?.remaining == 90, "Antigravity model-quota fallback")
-        rejected("Antigravity error code rejected") { _ = try AdditionalParsers.antigravity(["code": "unauthorized", "groups": []]) }
+        let agInit: JSON = ["agentInfo": ["name": "Antigravity ACP Server", "version": "1.5.3"]]
+        let agSession: JSON = [
+            "sessionId": "sess-1",
+            "_meta": ["antigravity": ["tier": ["name": "Google AI Pro", "id": "g1-pro-tier", "upgradeUri": "https://antigravity.google/g1-upgrade"]]],
+            "models": [
+                "currentModelId": "gemini-4-neon-high",
+                "availableModels": [
+                    ["modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"],
+                    ["modelId": "claude-sonnet-5-5-medium", "name": "Claude Sonnet 5.5 (Medium)"],
+                ],
+            ],
+        ]
+        let ag = try! AdditionalParsers.antigravityACP(initialization: agInit, session: agSession, now: now)
+        check(ag.plan == "Google AI Pro" && ag.windows.isEmpty && ag.details?.version == "1.5.3", "Antigravity ACP tier, version, and no fabricated quota windows")
+        check(ag.facts.contains { $0.label == "Default model" && $0.value == "Gemini 4 Neon (High)" }, "Antigravity ACP default model fact")
+        check(ag.facts.contains { $0.label == "Available models" && $0.value == "2" }, "Antigravity ACP model count fact")
+        check(ag.facts.contains { $0.label == "Quotas" && $0.value.contains("/usage") }, "Antigravity ACP points users to CLI /usage")
+        check(!ag.isStale, "Antigravity on-demand ACP account stays non-stale between manual refreshes")
+        var agOldTimestamp = ag
+        agOldTimestamp.updatedAt = now.addingTimeInterval(-3600)
+        check(!agOldTimestamp.isStale, "Antigravity on-demand ACP account does not time out as stale")
+        var agErrored = ag
+        agErrored.error = "Sign-in required"
+        check(agErrored.isStale, "Antigravity ACP account with error is marked stale")
+        rejected("Antigravity ACP empty session rejected") { _ = try AdditionalParsers.antigravityACP(initialization: [:], session: [:]) }
 
-        let uid = getuid()
-        let own = "\(uid) 100 1 /Applications/Antigravity.app/Contents/Resources/language_server_macos_arm --csrf_token=abc --extension_server_port 5999"
-        let ignored = "\(uid) 101 1 /Applications/Cursor.app/language_server --csrf_token no"
-        let monitor = "\(uid) 200 1 /Applications/CodexBar.app/Contents/MacOS/CodexBar"
-        let monitorChild = "\(uid) 201 200 /Applications/Antigravity.app/Contents/Resources/language_server --csrf_token=ignore"
-        let processes = LocalAntigravityProcess.parse([own, ignored, monitor, monitorChild].joined(separator: "\n"))
-        check(processes.count == 1 && processes[0].pid == 100 && processes[0].csrf == "abc", "local Antigravity excludes other apps and CodexBar-owned sessions")
-        check(processes.first?.extensionPort == 5999, "local Antigravity flag parsing")
-        check(AntigravityLocalClient.ports("p100\nn127.0.0.1:5999\nn*:6000\nn/other/file") == [5999,6000], "local API ports are process scoped")
-        check(LocalAntigravityProcess.parse(own, uid: uid + 1).isEmpty, "other users' processes are excluded")
+        let tempBinDir = FileManager.default.temporaryDirectory.appendingPathComponent("burndownbar-agy-test-\(UUID().uuidString)", isDirectory: true)
+        try! FileManager.default.createDirectory(at: tempBinDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempBinDir) }
+        let fakeAgy = tempBinDir.appendingPathComponent("agy")
+        try! "#!/bin/sh\nexit 0\n".write(to: fakeAgy, atomically: true, encoding: .utf8)
+        try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeAgy.path)
+        check(AntigravityACPClient.resolveBinary(environment: ["PATH": tempBinDir.path], homeDirectory: "/nonexistent") == fakeAgy.path,
+              "Antigravity ACP resolves executable agy from PATH")
+        check(AntigravityACPClient.resolveBinary(environment: ["PATH": "/nonexistent"], homeDirectory: "/nonexistent") == nil
+              || FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/agy")
+              || FileManager.default.isExecutableFile(atPath: "/usr/local/bin/agy"),
+              "Antigravity ACP returns nil when agy is absent from PATH and standard locations")
         func cookie(_ domain: String, expiry: Date? = nil) -> HTTPCookie {
             var properties: [HTTPCookiePropertyKey: Any] = [.domain: domain, .path: "/", .name: "session", .value: "fixture"]
             if let expiry { properties[.expires] = expiry }
@@ -172,6 +190,72 @@ enum AdditionalProviderTests {
         check(keychainCodex?.token == "saved-token" && keychainCodex?.source == "Access token · Keychain", "a saved Codex token wins over the CLI file")
         let envCodex = try? SubscriptionCredentials.codex(authFile: authFile, keychain: { _ in nil }, environment: ["CODEX_ACCESS_TOKEN": "from-env", "CODEX_ACCOUNT_ID": "acct-env"])
         check(envCodex?.token == "from-env" && envCodex?.accountID == "acct-env" && envCodex?.source == "Access token · environment", "Codex token from process environment")
+        let claudeStatusPayload: JSON = [
+            "version": "2.1.80",
+            "model": ["id": "claude-opus-4-6", "display_name": "Opus"],
+            "context_window": ["used_percentage": 22.4, "context_window_size": 200000],
+            "cost": ["total_cost_usd": 0.42],
+            "rate_limits": [
+                "five_hour": ["used_percentage": 34.0, "resets_at": 1794751200],
+                "seven_day": ["used_percentage": 12.5, "resets_at": 1795010400],
+            ],
+        ]
+        let claudeParsed = try! AdditionalParsers.claudeStatusLine(claudeStatusPayload, capturedAt: now, now: now)
+        check(claudeParsed.plan == "Claude Code" && claudeParsed.details?.source == "Claude Code statusLine" && claudeParsed.details?.version == "2.1.80",
+              "Claude statusLine metadata and version")
+        check(claudeParsed.windows.count == 2 && claudeParsed.windows[0].remaining == 66 && claudeParsed.windows[1].remaining == 87.5,
+              "Claude statusLine parses five_hour and seven_day used_percentage")
+        check(claudeParsed.windows[0].reset == Date(timeIntervalSince1970: 1794751200), "Claude statusLine parses Unix resets_at")
+        check(claudeParsed.facts.contains { $0.label == "Model" && $0.value == "Opus" }
+              && claudeParsed.facts.contains { $0.label == "Context used" && $0.value == "22%" }
+              && claudeParsed.facts.contains { $0.label == "Session cost" && $0.value == "$0.42" },
+              "Claude statusLine extracts model, context, and session cost facts")
+        var claudeOld = claudeParsed
+        claudeOld.updatedAt = now.addingTimeInterval(-3600)
+        check(!claudeOld.isStale, "Claude passive statusLine snapshot does not time out as stale")
+        var claudeErrored = claudeParsed
+        claudeErrored.error = "Missing snapshot"
+        check(claudeErrored.isStale, "Claude statusLine account with error is marked stale")
+
+        let claudeNoLimits = try! AdditionalParsers.claudeStatusLine(["model": ["display_name": "Sonnet"]], now: now)
+        check(claudeNoLimits.windows.isEmpty && claudeNoLimits.facts.contains { $0.label == "Rate limits" },
+              "Claude statusLine without rate_limits shows guidance without fake bars")
+        rejected("Claude statusLine empty payload rejected") { _ = try AdditionalParsers.claudeStatusLine([:]) }
+
+        let claudeTemp = root.appendingPathComponent("claude-statusline", isDirectory: true)
+        let claudeClient = ClaudeStatusLineClient(
+            snapshotURL: claudeTemp.appendingPathComponent("cache/claude-status.json"),
+            hookScriptURL: claudeTemp.appendingPathComponent("support/claude-statusline-hook.sh"),
+            upstreamURL: claudeTemp.appendingPathComponent("support/claude-statusline-upstream.txt"),
+            settingsURL: claudeTemp.appendingPathComponent("claude/settings.json")
+        )
+        try! FileManager.default.createDirectory(at: claudeClient.settingsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let existingSettings: JSON = ["theme": "dark", "statusLine": ["type": "command", "command": "echo upstream-ok"]]
+        try! JSONSerialization.data(withJSONObject: existingSettings).write(to: claudeClient.settingsURL)
+        check(!claudeClient.isHookInstalled(), "Claude statusLine hook is not installed before setup")
+        let installMsg = try! claudeClient.installHook()
+        check(claudeClient.isHookInstalled() && installMsg.contains("preserved"), "Claude statusLine hook installs and preserves existing command")
+
+        let hookProc = Process(), hookIn = Pipe(), hookOut = Pipe()
+        hookProc.executableURL = claudeClient.hookScriptURL
+        hookProc.standardInput = hookIn; hookProc.standardOutput = hookOut; hookProc.standardError = FileHandle.nullDevice
+        try! hookProc.run()
+        hookIn.fileHandleForWriting.write(try! JSONSerialization.data(withJSONObject: claudeStatusPayload))
+        try! hookIn.fileHandleForWriting.close()
+        let hookStdout = String(data: hookOut.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        hookProc.waitUntilExit()
+        check(hookProc.terminationStatus == 0 && hookStdout.trimmingCharacters(in: .whitespacesAndNewlines) == "upstream-ok",
+              "Claude statusLine hook executes cleanly and chains upstream output")
+        let fetchedClaude = try! claudeClient.fetch(now: now)
+        check(fetchedClaude.windows.map(\.remaining) == [66, 87.5] && fetchedClaude.origin == .claude,
+              "Claude statusLine client fetches snapshot written by hook")
+
+        let removeMsg = try! claudeClient.removeHook()
+        check(!claudeClient.isHookInstalled() && removeMsg.contains("restored"), "Claude statusLine hook removal restores previous statusLine")
+        let restoredSettings = try! JSONSerialization.jsonObject(with: Data(contentsOf: claudeClient.settingsURL)) as! JSON
+        check(((restoredSettings["statusLine"] as? JSON)?["command"] as? String) == "echo upstream-ok"
+              && (restoredSettings["theme"] as? String) == "dark",
+              "Claude statusLine removal preserves unrelated settings and restores previous command")
         return checks
     }
 }
