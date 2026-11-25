@@ -222,7 +222,7 @@ enum AdditionalProviderTests {
               "Claude statusLine without rate_limits shows guidance without fake bars")
         rejected("Claude statusLine empty payload rejected") { _ = try AdditionalParsers.claudeStatusLine([:]) }
 
-        let claudeTemp = root.appendingPathComponent("claude-statusline", isDirectory: true)
+        let claudeTemp = root.appendingPathComponent("Claude's Application Support", isDirectory: true)
         let claudeClient = ClaudeStatusLineClient(
             snapshotURL: claudeTemp.appendingPathComponent("cache/claude-status.json"),
             hookScriptURL: claudeTemp.appendingPathComponent("support/claude-statusline-hook.sh"),
@@ -235,9 +235,34 @@ enum AdditionalProviderTests {
         check(!claudeClient.isHookInstalled(), "Claude statusLine hook is not installed before setup")
         let installMsg = try! claudeClient.installHook()
         check(claudeClient.isHookInstalled() && installMsg.contains("preserved"), "Claude statusLine hook installs and preserves existing command")
+        let installedSettings = try! JSONSerialization.jsonObject(with: Data(contentsOf: claudeClient.settingsURL)) as! JSON
+        let installedCommand = (installedSettings["statusLine"] as! JSON)["command"] as! String
+        let manualSettings = try! JSONSerialization.jsonObject(with: Data(ClaudeStatusLineClient.manualSettingsSnippet(hookScriptURL: claudeClient.hookScriptURL).utf8)) as! JSON
+        check((manualSettings["statusLine"] as? JSON)?["command"] as? String == installedCommand,
+              "Claude manual setup uses the same shell-quoted command as installation")
+
+        // Reproduce an existing installation with the unquoted Application Support path.
+        var legacySettings = installedSettings
+        legacySettings["statusLine"] = ["type": "command", "command": claudeClient.hookScriptURL.path, "padding": 2]
+        try! JSONSerialization.data(withJSONObject: legacySettings).write(to: claudeClient.settingsURL)
+        check(!claudeClient.isHookInstalled(), "Claude unquoted legacy hook is not reported as working")
+        do { _ = try claudeClient.fetch(now: now); check(false, "Claude missing snapshot still reports an error after repair") }
+        catch { check(error.localizedDescription.contains("Restart Claude Code"), "Claude repaired hook explains how to capture the first snapshot") }
+        let repairedSettings = try! JSONSerialization.jsonObject(with: Data(contentsOf: claudeClient.settingsURL)) as! JSON
+        check(claudeClient.isHookInstalled() && (repairedSettings["statusLine"] as? JSON)?["padding"] as? Int == 2
+              && repairedSettings["theme"] as? String == "dark",
+              "Claude fetch repairs the legacy command while preserving settings")
+        check(try! !claudeClient.repairLegacyHookCommand(), "Claude hook repair is idempotent")
+        // Reinstallation must not save the legacy hook as its own upstream.
+        try! JSONSerialization.data(withJSONObject: legacySettings).write(to: claudeClient.settingsURL)
+        _ = try! claudeClient.installHook()
+        _ = try! claudeClient.installHook()
+        check(try! String(contentsOf: claudeClient.upstreamURL, encoding: .utf8) == "echo upstream-ok",
+              "Claude reinstall preserves the original upstream without chaining itself")
 
         let hookProc = Process(), hookIn = Pipe(), hookOut = Pipe()
-        hookProc.executableURL = claudeClient.hookScriptURL
+        hookProc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        hookProc.arguments = ["-c", installedCommand]
         hookProc.standardInput = hookIn; hookProc.standardOutput = hookOut; hookProc.standardError = FileHandle.nullDevice
         try! hookProc.run()
         hookIn.fileHandleForWriting.write(try! JSONSerialization.data(withJSONObject: claudeStatusPayload))

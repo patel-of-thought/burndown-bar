@@ -64,15 +64,17 @@ struct ClaudeStatusLineClient {
     }
 
     static func manualSettingsSnippet(hookScriptURL: URL = defaultHookScriptURL) -> String {
-        let quoted = hookScriptURL.path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        return """
-        {
-          "statusLine": {
-            "type": "command",
-            "command": "\(quoted)"
-          }
-        }
-        """
+        let settings: JSON = ["statusLine": ["type": "command", "command": shellSingleQuoted(hookScriptURL.path)]]
+        let data = try! JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .sortedKeys])
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private var hookCommand: String { Self.shellSingleQuoted(hookScriptURL.path) }
+
+    // Recognize the old unquoted command when reinstalling or removing the hook,
+    // so it cannot become its own upstream command.
+    private func isOwnCommand(_ command: String) -> Bool {
+        command == hookCommand || command == hookScriptURL.path
     }
 
     func isHookInstalled() -> Bool {
@@ -81,7 +83,20 @@ struct ClaudeStatusLineClient {
               let root = try? JSONSerialization.jsonObject(with: data) as? JSON,
               let statusLine = root["statusLine"] as? JSON,
               let command = statusLine["command"] as? String else { return false }
-        return command == hookScriptURL.path
+        return command == hookCommand
+    }
+
+    @discardableResult
+    func repairLegacyHookCommand() throws -> Bool {
+        guard let data = try? Data(contentsOf: settingsURL),
+              var settings = try? JSONSerialization.jsonObject(with: data) as? JSON,
+              var statusLine = settings["statusLine"] as? JSON,
+              statusLine["command"] as? String == hookScriptURL.path else { return false }
+        statusLine["command"] = hookCommand
+        settings["statusLine"] = statusLine
+        let encoded = try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .sortedKeys])
+        try encoded.write(to: settingsURL, options: .atomic)
+        return true
     }
 
     func hasSnapshot() -> Bool {
@@ -112,7 +127,7 @@ struct ClaudeStatusLineClient {
         if let existing = settings["statusLine"] as? JSON,
            let existingCommand = existing["command"] as? String,
            !existingCommand.isEmpty,
-           existingCommand != hookScriptURL.path {
+           !isOwnCommand(existingCommand) {
             try existingCommand.write(to: upstreamURL, atomically: true, encoding: .utf8)
             chainedExisting = true
         }
@@ -123,15 +138,15 @@ struct ClaudeStatusLineClient {
 
         settings["statusLine"] = [
             "type": "command",
-            "command": hookScriptURL.path,
+            "command": hookCommand,
         ]
         let encoded = try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .sortedKeys])
         try encoded.write(to: settingsURL, options: .atomic)
 
         if chainedExisting {
-            return "Installed the Claude Code statusLine hook in ~/.claude/settings.json and preserved your existing statusLine command. Send a prompt in Claude Code to capture usage."
+            return "Installed the Claude Code statusLine hook in ~/.claude/settings.json and preserved your existing statusLine command. Restart Claude Code, then send a prompt to capture usage."
         }
-        return "Installed the Claude Code statusLine hook in ~/.claude/settings.json. Send a prompt in Claude Code to capture usage."
+        return "Installed the Claude Code statusLine hook in ~/.claude/settings.json. Restart Claude Code, then send a prompt to capture usage."
     }
 
     @discardableResult
@@ -142,7 +157,7 @@ struct ClaudeStatusLineClient {
             let data = try Data(contentsOf: settingsURL)
             if !data.isEmpty, var settings = try JSONSerialization.jsonObject(with: data) as? JSON,
                let statusLine = settings["statusLine"] as? JSON,
-               statusLine["command"] as? String == hookScriptURL.path {
+               let command = statusLine["command"] as? String, isOwnCommand(command) {
                 if let previous = try? String(contentsOf: upstreamURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
                    !previous.isEmpty {
                     settings["statusLine"] = ["type": "command", "command": previous]
@@ -163,10 +178,12 @@ struct ClaudeStatusLineClient {
     }
 
     func fetch(now: Date = Date()) throws -> Account {
+        let repaired = try repairLegacyHookCommand()
         guard FileManager.default.fileExists(atPath: snapshotURL.path),
               let data = try? Data(contentsOf: snapshotURL), !data.isEmpty else {
             if isHookInstalled() {
-                throw SubscriptionError.message("Claude Code statusLine hook is installed. Send a prompt in Claude Code to capture rate limits.")
+                let prefix = repaired ? "Repaired the Claude Code statusLine hook command." : "Claude Code statusLine hook is installed."
+                throw SubscriptionError.message("\(prefix) Restart Claude Code, then send a prompt to capture rate limits.")
             }
             throw SubscriptionError.message("Install the Claude Code statusLine hook in Connections to read local rate limits without OAuth tokens or cookies.")
         }

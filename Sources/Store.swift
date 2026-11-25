@@ -463,7 +463,7 @@ enum DashboardSection: String, CaseIterable, Identifiable {
                 signInMessage = "Found Claude Code statusLine snapshot. Checking usage…"
                 Task { await refresh() }
             } else {
-                signInMessage = "Claude Code statusLine hook is installed. Send a prompt in Claude Code to capture rate limits, then check again."
+                signInMessage = "Claude Code statusLine hook is installed. Restart Claude Code, then send a prompt to capture rate limits and check again."
             }
             return
         }
